@@ -2,6 +2,7 @@
 
 $.global.AEVersions = (function (existingApi) {
         var MAX_VERSION_JUMPS = 5;
+        var CANCELLED = new Error('Version search cancelled');
         var api = existingApi || {};
 
         function isDigit(ch) {
@@ -21,7 +22,8 @@ $.global.AEVersions = (function (existingApi) {
             for (i = 0; i < name.length - 1; i++) {
                 ch = name.charAt(i);
                 if ((ch === 'v' || ch === 'V') && isDigit(name.charAt(i + 1))) {
-                    prev = (i === 0) ? '' : name.charAt(i - 1);
+                    // File.name and Folder.name encode separators such as spaces as %20.
+                    prev = File.decode(name.substring(0, i)).slice(-1);
                     if (i === 0 || !isAlphaNum(prev)) {
                         j = i + 1;
                         while (j < name.length && isDigit(name.charAt(j))) {
@@ -47,7 +49,8 @@ $.global.AEVersions = (function (existingApi) {
             }
 
             var width = token.digits.length;
-            var padded = (new Array(width + 1).join('0') + versionNumber).slice(-width);
+            var padded = String(versionNumber);
+            while (padded.length < width) padded = '0' + padded;
             var replacement = token.letter + padded;
 
             return fileName.substring(0, token.start) + replacement + fileName.substring(token.end);
@@ -66,6 +69,47 @@ $.global.AEVersions = (function (existingApi) {
             };
         }
 
+        // Keep fast lookups silent. Window.update pumps queued input during longer scans.
+        function createSearch() {
+            var nextUpdate = new Date().getTime() + 500;
+            var palette = null;
+            var cancelled = false;
+
+            function cancel() {
+                cancelled = true;
+            }
+
+            function checkCancel(finishing) {
+                var key = ScriptUI.environment.keyboardState.keyName;
+                if (key === 'Escape' || key === 'Esc') {
+                    cancel();
+                }
+                var now = new Date().getTime();
+                // Flush any queued tap before committing, without opening a late palette.
+                if (!cancelled && (finishing ? palette : now >= nextUpdate)) {
+                    if (!palette) {
+                        palette = new Window('palette', 'Searching for versions');
+                        palette.add('button', undefined, 'Cancel (Esc)').onClick = cancel;
+                        palette.onClose = cancel;
+                        palette.addEventListener('keydown', function (event) {
+                            if (event.keyName === 'Escape' || event.keyName === 'Esc') cancel();
+                        }, true);
+                        palette.show();
+                    }
+                    palette.update();
+                    nextUpdate = now + 40;
+                }
+                if (cancelled) throw CANCELLED;
+            }
+
+            return {
+                checkCancel: checkCancel,
+                close: function () {
+                    if (palette && palette.visible) palette.close();
+                }
+            };
+        }
+
         // Cache only for one click so newly rendered files are visible next time.
         function folderRecord(folder, cache) {
             var key = '$' + folder.fsName;
@@ -73,36 +117,27 @@ $.global.AEVersions = (function (existingApi) {
                 cache[key] = {
                     exists: folder.exists,
                     exact: {},
-                    entries: null,
-                    sequences: null,
+                    scans: {},
                     siblings: null
                 };
             }
             return cache[key];
         }
 
-        function folderEntries(folder, record) {
-            if (record.entries === null) {
-                record.entries = folder.getFiles();
-            }
-            return record.entries;
-        }
-
         function sequenceKey(token) {
             return '$' + token.prefix.toLowerCase() + '|' + token.extension.toLowerCase();
         }
 
-        function findSequenceCandidateInFolder(folder, candidateName, cache) {
-            var token = parseTrailingNumberToken(candidateName);
-            if (!token) {
-                return null;
-            }
-
-            var record = folderRecord(folder, cache);
-            if (record.sequences === null) {
-                record.sequences = {};
-                var entries = folderEntries(folder, record);
+        function findSequenceCandidate(folder, record, candidateName, token, mask, cache) {
+            // In fallback folders, one mask covers all five versions of this shot.
+            // Keep exact frames separate so they still win over the first frame.
+            var scan = record.scans['$' + mask];
+            if (!scan) {
+                scan = { exact: {}, first: {} };
+                cache.checkCancel();
+                var entries = folder.getFiles(mask) || [];
                 for (var i = 0; i < entries.length; i++) {
+                    if (i % 64 === 0) cache.checkCancel();
                     var entry = entries[i];
                     if (!(entry instanceof File)) {
                         continue;
@@ -111,24 +146,31 @@ $.global.AEVersions = (function (existingApi) {
                     if (!frameToken) {
                         continue;
                     }
+                    var name = entry.name.toLowerCase();
+                    scan.exact['$' + name] = entry;
                     var key = sequenceKey(frameToken);
-                    var first = record.sequences[key];
-                    // Keep the same first-frame ordering without sorting every frame.
-                    if (!first || entry.name.toLowerCase() < first.name.toLowerCase()) {
-                        record.sequences[key] = entry;
+                    var first = scan.first[key];
+                    if (!first || name < first.name.toLowerCase()) {
+                        scan.first[key] = entry;
                     }
                 }
+                record.scans['$' + mask] = scan;
             }
-            return record.sequences[sequenceKey(token)] || null;
+            return scan.exact['$' + candidateName.toLowerCase()] || scan.first[sequenceKey(token)] || null;
         }
 
-        function findCandidateInFolder(folder, candidateName, allowSequenceFrameMismatch, cache) {
+        function findCandidateInFolder(folder, candidateName, frame, cache, siblingMask) {
             if (!(folder instanceof Folder)) {
                 return null;
             }
+            cache.checkCancel();
             var record = folderRecord(folder, cache);
             if (!record.exists) {
                 return null;
+            }
+
+            if (siblingMask) {
+                return findSequenceCandidate(folder, record, candidateName, frame, siblingMask, cache);
             }
 
             var key = '$' + candidateName;
@@ -139,13 +181,13 @@ $.global.AEVersions = (function (existingApi) {
             if (record.exact[key]) {
                 return record.exact[key];
             }
-            return allowSequenceFrameMismatch
-                ? findSequenceCandidateInFolder(folder, candidateName, cache)
+            return frame
+                ? findSequenceCandidate(folder, record, candidateName, frame, File.decode(frame.prefix + '*' + frame.extension), cache)
                 : null;
         }
 
-        function findCandidateInParentSiblings(srcFile, candidateName, allowSequenceFrameMismatch, cache) {
-            var parentDir = srcFile.parent && srcFile.parent.parent ? srcFile.parent.parent : null;
+        function findCandidateInParentSiblings(sourceFolder, candidateName, frame, cache, siblingMask) {
+            var parentDir = sourceFolder.parent;
             if (!parentDir || !(parentDir instanceof Folder)) {
                 return null;
             }
@@ -155,9 +197,11 @@ $.global.AEVersions = (function (existingApi) {
             }
 
             if (record.siblings === null) {
-                var entries = folderEntries(parentDir, record);
+                cache.checkCancel();
+                var entries = parentDir.getFiles() || [];
                 record.siblings = [];
                 for (var i = 0; i < entries.length; i++) {
+                    if (i % 64 === 0) cache.checkCancel();
                     if (entries[i] instanceof Folder) {
                         record.siblings.push(entries[i]);
                     }
@@ -171,12 +215,13 @@ $.global.AEVersions = (function (existingApi) {
                 });
             }
 
+            var sourcePath = sourceFolder.fsName;
             for (var j = 0; j < record.siblings.length; j++) {
                 var folder = record.siblings[j];
-                if (folder.fsName === srcFile.parent.fsName) {
+                if (folder.fsName === sourcePath) {
                     continue;
                 }
-                var siblingFile = findCandidateInFolder(folder, candidateName, allowSequenceFrameMismatch, cache);
+                var siblingFile = findCandidateInFolder(folder, candidateName, frame, cache, siblingMask);
                 if (siblingFile) {
                     return siblingFile;
                 }
@@ -184,13 +229,16 @@ $.global.AEVersions = (function (existingApi) {
             return null;
         }
 
-        function findVersionFile(srcFile, direction, allowSequenceFrameMismatch, cache) {
-            var token = findLastVersionToken(srcFile.name);
-            if (!token) {
-                return null;
-            }
-
+        function findVersionFile(srcFile, token, direction, allowSequenceFrameMismatch, cache) {
             var currentVersion = parseInt(token.digits, 10);
+            var sourceFolder = srcFile.parent;
+            var folderToken = findLastVersionToken(sourceFolder.name);
+            var sourceFrame = allowSequenceFrameMismatch && parseTrailingNumberToken(srcFile.name);
+            // A trailing v002 in a movie name is not a frame number.
+            var siblingMask = sourceFrame && sourceFrame.prefix.length >= token.end
+                ? File.decode(srcFile.name.substring(0, token.start + 1) + '*' +
+                    sourceFrame.prefix.substring(token.end) + '*' + sourceFrame.extension)
+                : null;
             var step;
 
             for (step = 1; step <= MAX_VERSION_JUMPS; step++) {
@@ -200,13 +248,25 @@ $.global.AEVersions = (function (existingApi) {
                 }
 
                 var candidateName = setVersionInName(srcFile.name, token, targetVersion);
+                var frame = siblingMask ? parseTrailingNumberToken(candidateName) : null;
 
-                var sameFolder = findCandidateInFolder(srcFile.parent, candidateName, allowSequenceFrameMismatch, cache);
+                var sameFolder = findCandidateInFolder(sourceFolder, candidateName, frame, cache);
                 if (sameFolder) {
                     return sameFolder;
                 }
 
-                var siblingFolderFile = findCandidateInParentSiblings(srcFile, candidateName, allowSequenceFrameMismatch, cache);
+                // Common layout: shot_v002/shot_v002.0001.png. Probe the corresponding
+                // folder before listing every other shot in the render directory.
+                if (folderToken && parseInt(folderToken.digits, 10) === currentVersion && sourceFolder.parent) {
+                    var folderName = setVersionInName(sourceFolder.name, folderToken, targetVersion);
+                    var expected = new Folder(sourceFolder.parent.fsName + '/' + folderName);
+                    var match = findCandidateInFolder(expected, candidateName, frame, cache);
+                    if (match) {
+                        return match;
+                    }
+                }
+
+                var siblingFolderFile = findCandidateInParentSiblings(sourceFolder, candidateName, frame, cache, siblingMask);
                 if (siblingFolderFile) {
                     return siblingFolderFile;
                 }
@@ -424,6 +484,53 @@ $.global.AEVersions = (function (existingApi) {
             return message;
         }
 
+        function planVersions(targets, direction, skipped) {
+            var search = createSearch();
+            var ready = [];
+            try {
+                for (var i = 0; i < targets.length; i++) {
+                    search.checkCancel();
+                    var target = targets[i];
+                    try {
+                        var source = target.footage.mainSource;
+                        var file = source && source.file;
+                        if (!file) {
+                            skipped.push(target.name + ' (no file source)');
+                            continue;
+                        }
+                        var token = findLastVersionToken(file.name);
+                        if (!token) {
+                            skipped.push(target.name + ' (no v## token found)');
+                            continue;
+                        }
+                        var allowSequenceFrameMismatch = false;
+                        try {
+                            allowSequenceFrameMismatch = !source.isStill;
+                        } catch (isStillErr) {
+                        }
+                        target.newFile = findVersionFile(file, token, direction, allowSequenceFrameMismatch, search);
+                        if (target.newFile) {
+                            ready.push(target);
+                        } else {
+                            skipped.push(target.name + (direction > 0
+                                ? ' (next version not found in current/sibling folders)'
+                                : ' (previous version not found in current/sibling folders)'));
+                        }
+                    } catch (err) {
+                        if (err === CANCELLED) throw err;
+                        skipped.push(target.name + ' (version failed: ' + err.toString() + ')');
+                    }
+                }
+                search.checkCancel(true);
+                return ready;
+            } catch (err) {
+                if (err === CANCELLED) return null;
+                throw err;
+            } finally {
+                search.close();
+            }
+        }
+
         function run(direction, logPrefix) {
             var prefix = logPrefix || 'Version';
             var message = '';
@@ -454,9 +561,18 @@ $.global.AEVersions = (function (existingApi) {
 
             var updated = 0;
             var skipped = [];
-            var cache = {};
             var groupName = direction === 0 ? 'Reload Selected Sources'
                 : (direction > 0 ? 'Version Up Selected Sources' : 'Version Down Selected Sources');
+
+            // Resolve the entire selection before changing anything, even on cancellation.
+            if (direction !== 0) {
+                targets = planVersions(targets, direction, skipped);
+                if (!targets) {
+                    message = 'Version search cancelled. No sources changed.';
+                    $.writeln(message);
+                    return { updated: 0, skipped: skipped, statusMessage: message, message: message, reason: 'cancelled' };
+                }
+            }
 
             app.beginUndoGroup(groupName);
 
@@ -465,37 +581,16 @@ $.global.AEVersions = (function (existingApi) {
                     var target = targets[i];
                     var footage = target.footage;
                     try {
-                        var source = footage.mainSource;
-                        if (!source || !source.file) {
-                            skipped.push(target.name + ' (no file source)');
-                            continue;
-                        }
-
                         if (direction === 0) {
+                            var source = footage.mainSource;
+                            if (!source || !source.file) {
+                                skipped.push(target.name + ' (no file source)');
+                                continue;
+                            }
                             source.reload();
-                            updated++;
-                            continue;
+                        } else {
+                            replaceFootage(footage, target.newFile);
                         }
-
-                        var srcFile = source.file;
-                        if (!findLastVersionToken(srcFile.name)) {
-                            skipped.push(target.name + ' (no v## token found)');
-                            continue;
-                        }
-                        var allowSequenceFrameMismatch = false;
-                        try {
-                            allowSequenceFrameMismatch = !source.isStill;
-                        } catch (isStillErr) {
-                        }
-
-                        var newFile = findVersionFile(srcFile, direction, allowSequenceFrameMismatch, cache);
-                        if (!newFile) {
-                            skipped.push(target.name + (direction > 0
-                                ? ' (next version not found in current/sibling folders)'
-                                : ' (previous version not found in current/sibling folders)'));
-                            continue;
-                        }
-                        replaceFootage(footage, newFile);
                         updated++;
                     } catch (err) {
                         skipped.push(target.name + (direction === 0 ? ' (reload failed: ' : ' (version failed: ')
